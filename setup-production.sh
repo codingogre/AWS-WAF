@@ -4,6 +4,17 @@
 #
 # Multi-account centralized WAF management with Elastic logging
 # This script sets up EVERYTHING for production-grade WAF logging to Elastic
+#
+# Usage:
+#   ./setup-production.sh           - Create all resources
+#   ./setup-production.sh --delete  - Delete all resources
+#   ./setup-production.sh -d        - Delete all resources (short form)
+
+# Parse command line arguments
+DELETE_MODE=false
+if [ "$1" = "--delete" ] || [ "$1" = "-d" ]; then
+    DELETE_MODE=true
+fi
 
 set -e
 
@@ -19,6 +30,440 @@ print_warning() { echo -e "${YELLOW}⚠${NC} $1"; }
 print_info() { echo -e "${BLUE}ℹ${NC} $1"; }
 print_section() { echo -e "\n${BLUE}========================================${NC}"; echo -e "${BLUE}$1${NC}"; echo -e "${BLUE}========================================${NC}\n"; }
 
+# Function to print all created resources
+print_all_resources() {
+    print_section "Created AWS Resources Summary"
+
+    echo "The following AWS resources were created/configured:"
+    echo ""
+
+    # IAM Resources
+    if aws iam get-role --role-name "AWSConfigRole" 2>/dev/null >/dev/null; then
+        echo -e "${YELLOW}IAM Resources:${NC}"
+        echo "  • Role: AWSConfigRole"
+
+        # List attached policies
+        ATTACHED_POLICIES=$(aws iam list-attached-role-policies --role-name "AWSConfigRole" 2>/dev/null | jq -r '.AttachedPolicies[].PolicyName' 2>/dev/null || true)
+        if [ -n "$ATTACHED_POLICIES" ]; then
+            echo "$ATTACHED_POLICIES" | while read POLICY_NAME; do
+                if [ -n "$POLICY_NAME" ]; then
+                    echo "    - Attached Policy: $POLICY_NAME"
+                fi
+            done
+        fi
+        echo ""
+    fi
+
+    # S3 Buckets
+    S3_BUCKETS=$(aws s3 ls 2>/dev/null | grep -E "aws-waf-logs-|aws-config-bucket-" | awk '{print $3}' || true)
+    if [ -n "$S3_BUCKETS" ]; then
+        echo -e "${YELLOW}S3 Buckets:${NC}"
+        echo "$S3_BUCKETS" | while read BUCKET; do
+            if [ -n "$BUCKET" ]; then
+                echo "  • s3://$BUCKET"
+            fi
+        done
+        echo ""
+    fi
+
+    # AWS Config
+    CONFIG_RECORDERS=$(aws configservice describe-configuration-recorders --region "$REGION" 2>/dev/null | jq -r '.ConfigurationRecorders[].name' 2>/dev/null || true)
+    if [ -n "$CONFIG_RECORDERS" ]; then
+        echo -e "${YELLOW}AWS Config:${NC}"
+        echo "$CONFIG_RECORDERS" | while read RECORDER; do
+            if [ -n "$RECORDER" ]; then
+                echo "  • Configuration Recorder: $RECORDER"
+            fi
+        done
+
+        CHANNELS=$(aws configservice describe-delivery-channels --region "$REGION" 2>/dev/null | jq -r '.DeliveryChannels[].name' 2>/dev/null || true)
+        echo "$CHANNELS" | while read CHANNEL; do
+            if [ -n "$CHANNEL" ]; then
+                echo "  • Delivery Channel: $CHANNEL"
+            fi
+        done
+        echo ""
+    fi
+
+    # Firewall Manager Policies
+    FMS_POLICIES=$(aws fms list-policies --region "$REGION" 2>/dev/null | jq -r '.PolicyList[] | select(.PolicyName=="FMS-WAF-Policy") | "\(.PolicyId)|\(.PolicyName)"' 2>/dev/null || true)
+    if [ -n "$FMS_POLICIES" ]; then
+        echo -e "${YELLOW}AWS Firewall Manager:${NC}"
+        echo "$FMS_POLICIES" | while IFS='|' read POLICY_ID POLICY_NAME; do
+            if [ -n "$POLICY_ID" ]; then
+                echo "  • Policy: $POLICY_NAME (ID: $POLICY_ID)"
+            fi
+        done
+        echo ""
+    fi
+
+    # WAF Web ACLs
+    WAF_ACLS=$(aws wafv2 list-web-acls --scope REGIONAL --region "$REGION" 2>/dev/null | jq -r '.WebACLs[] | select(.Name | contains("FMManagedWebACLV2")) | "\(.Name)|\(.ARN)"' 2>/dev/null || true)
+    if [ -n "$WAF_ACLS" ]; then
+        echo -e "${YELLOW}WAF Resources (managed by FMS):${NC}"
+        echo "$WAF_ACLS" | while IFS='|' read NAME ARN; do
+            if [ -n "$NAME" ]; then
+                echo "  • Web ACL: $NAME"
+            fi
+        done
+        echo ""
+    fi
+
+    # SQS Queues
+    SQS_QUEUES=$(aws sqs list-queues --region "$REGION" 2>/dev/null | jq -r '.QueueUrls[]?' 2>/dev/null | grep -E 'aws-waf-logs|waf-logs' || true)
+    if [ -n "$SQS_QUEUES" ]; then
+        echo -e "${YELLOW}SQS Queues:${NC}"
+        echo "$SQS_QUEUES" | while read QUEUE_URL; do
+            if [ -n "$QUEUE_URL" ]; then
+                QUEUE_NAME=$(echo "$QUEUE_URL" | awk -F'/' '{print $NF}')
+                echo "  • Queue: $QUEUE_NAME"
+                echo "    URL: $QUEUE_URL"
+            fi
+        done
+        echo ""
+    fi
+
+    # Secrets Manager
+    SECRETS=$(aws secretsmanager list-secrets --region "$REGION" 2>/dev/null | jq -r '.SecretList[] | select(.Name | contains("elastic-serverless-forwarder")) | .Name' 2>/dev/null || true)
+    if [ -n "$SECRETS" ]; then
+        echo -e "${YELLOW}AWS Secrets Manager:${NC}"
+        echo "$SECRETS" | while read SECRET_NAME; do
+            if [ -n "$SECRET_NAME" ]; then
+                echo "  • Secret: $SECRET_NAME"
+            fi
+        done
+        echo ""
+    fi
+
+    # CloudFormation Stacks
+    CFN_STACKS=$(aws cloudformation list-stacks --region "$REGION" 2>/dev/null | jq -r '.StackSummaries[] | select(.StackName | contains("elastic-serverless-forwarder")) | select(.StackStatus!="DELETE_COMPLETE") | "\(.StackName)|\(.StackStatus)"' 2>/dev/null || true)
+    if [ -n "$CFN_STACKS" ]; then
+        echo -e "${YELLOW}CloudFormation Stacks:${NC}"
+        echo "$CFN_STACKS" | while IFS='|' read STACK_NAME STATUS; do
+            if [ -n "$STACK_NAME" ]; then
+                echo "  • Stack: $STACK_NAME (Status: $STATUS)"
+            fi
+        done
+        echo ""
+    fi
+
+    echo -e "${BLUE}To delete all these resources, run:${NC}"
+    echo "  ./setup-production.sh --delete"
+    echo ""
+}
+
+# Handle DELETE mode
+if $DELETE_MODE; then
+    # Set region and account for deletion
+    REGION="${AWS_REGION:-us-east-1}"
+    ACCOUNT_ID=$(aws sts get-caller-identity --query 'Account' --output text)
+
+    # Resource tagging - must match what's used in creation
+    SCRIPT_TAG_KEY="ManagedBy"
+    SCRIPT_TAG_VALUE="FMS-WAF-Setup-Script"
+
+    # Unique naming for Config resources
+    CONFIG_RECORDER_NAME="FMS-WAF-ConfigRecorder"
+    CONFIG_DELIVERY_CHANNEL_NAME="FMS-WAF-DeliveryChannel"
+
+    echo ""
+    echo "╔════════════════════════════════════════════════════════════╗"
+    echo "║          AWS WAF Setup - COMPLETE CLEANUP                  ║"
+    echo "║                                                            ║"
+    echo "║  WARNING: This will delete ALL resources created by       ║"
+    echo "║  setup-production.sh script                                ║"
+    echo "╚════════════════════════════════════════════════════════════╝"
+    echo ""
+
+    print_warning "This will delete the following resources:"
+    echo "  • Firewall Manager policies and Web ACLs"
+    echo "  • CloudFormation stacks (Elastic Serverless Forwarder)"
+    echo "  • CloudTrail trail (waf-api-audit-trail)"
+    echo "  • SQS queues (WAF logs and CloudTrail)"
+    echo "  • Secrets Manager secrets"
+    echo "  • S3 buckets (WAF logs and Config)"
+    echo "  • AWS Config recorder and delivery channel"
+    echo "  • IAM roles and policies"
+    echo ""
+
+    read -p "Are you sure you want to proceed? Type 'DELETE' to confirm: " CONFIRM
+
+    if [ "$CONFIRM" != "DELETE" ]; then
+        echo "Aborted."
+        exit 0
+    fi
+
+    # Step 1: Delete Firewall Manager Policies
+    print_section "[1/10] Deleting Firewall Manager Policies"
+
+    FMS_POLICIES=$(aws fms list-policies --region "$REGION" --query 'PolicyList[?PolicyName==`FMS-WAF-Policy`].PolicyId' --output text 2>/dev/null | tr '\t' '\n' | grep -v "^None$" | grep -v "^$" || true)
+
+    if [ -n "$FMS_POLICIES" ]; then
+        echo "$FMS_POLICIES" | while read POLICY_ID; do
+            if [ -n "$POLICY_ID" ]; then
+                print_info "Deleting FMS policy: $POLICY_ID"
+                aws fms delete-policy --policy-id "$POLICY_ID" --region "$REGION" --delete-all-policy-resources 2>/dev/null || true
+            fi
+        done
+        print_success "Firewall Manager policies deleted"
+        echo "Waiting 30 seconds for FMS to clean up Web ACLs..."
+        sleep 30
+    else
+        print_info "No FMS policies found"
+    fi
+
+    # Step 2: Delete CloudFormation Stacks
+    print_section "[2/10] Deleting CloudFormation Stacks"
+
+    CFN_STACKS=$(aws cloudformation list-stacks --region "$REGION" \
+        --query 'StackSummaries[?contains(StackName, `elastic-serverless-forwarder`) && StackStatus!=`DELETE_COMPLETE`].StackName' \
+        --output text 2>/dev/null || true)
+
+    if [ -n "$CFN_STACKS" ]; then
+        for STACK_NAME in $CFN_STACKS; do
+            print_info "Deleting CloudFormation stack: $STACK_NAME"
+            aws cloudformation delete-stack --stack-name "$STACK_NAME" --region "$REGION" 2>/dev/null || true
+        done
+
+        echo "Waiting for stack deletion..."
+        for STACK_NAME in $CFN_STACKS; do
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME" --region "$REGION" 2>/dev/null || true
+        done
+        print_success "CloudFormation stacks deleted"
+    else
+        print_info "No CloudFormation stacks found"
+    fi
+
+    # Step 3: Delete CloudTrail Trail
+    print_section "[3/10] Deleting CloudTrail Trail"
+
+    TRAIL_NAME="waf-api-audit-trail"
+    EXISTING_TRAIL=$(aws cloudtrail describe-trails --trail-name-list "$TRAIL_NAME" --region "$REGION" 2>/dev/null | jq -r '.trailList[0].Name // empty')
+
+    if [ -n "$EXISTING_TRAIL" ]; then
+        print_info "Stopping CloudTrail trail: $TRAIL_NAME"
+        aws cloudtrail stop-logging --name "$TRAIL_NAME" --region "$REGION" 2>/dev/null || true
+
+        print_info "Deleting CloudTrail trail: $TRAIL_NAME"
+        aws cloudtrail delete-trail --name "$TRAIL_NAME" --region "$REGION" 2>/dev/null || true
+        print_success "CloudTrail trail deleted"
+    else
+        print_info "No CloudTrail trail found: $TRAIL_NAME"
+    fi
+
+    # Step 4: Delete SQS Queues
+    print_section "[4/10] Deleting SQS Queues"
+
+    SQS_QUEUES=$(aws sqs list-queues --region "$REGION" 2>/dev/null | jq -r '.QueueUrls[]?' | grep -E 'aws-waf-logs|waf-logs|aws-cloudtrail-waf' || true)
+
+    if [ -n "$SQS_QUEUES" ]; then
+        echo "$SQS_QUEUES" | while read QUEUE_URL; do
+            if [ -n "$QUEUE_URL" ]; then
+                print_info "Deleting SQS queue: $QUEUE_URL"
+                aws sqs delete-queue --queue-url "$QUEUE_URL" --region "$REGION" 2>/dev/null || true
+            fi
+        done
+        print_success "SQS queues deleted"
+    else
+        print_info "No SQS queues found"
+    fi
+
+    # Step 5: Delete Secrets Manager Secrets
+    print_section "[5/10] Deleting Secrets Manager Secrets"
+
+    SECRETS=$(aws secretsmanager list-secrets --region "$REGION" \
+        --query 'SecretList[?contains(Name, `elastic-serverless-forwarder`)].Name' \
+        --output text 2>/dev/null || true)
+
+    if [ -n "$SECRETS" ]; then
+        for SECRET_NAME in $SECRETS; do
+            print_info "Deleting secret: $SECRET_NAME"
+            aws secretsmanager delete-secret \
+                --secret-id "$SECRET_NAME" \
+                --region "$REGION" \
+                --force-delete-without-recovery 2>/dev/null || true
+        done
+        print_success "Secrets deleted"
+    else
+        print_info "No secrets found"
+    fi
+
+    # Step 5: Delete S3 Buckets (only those tagged by this script)
+    print_section "[6/10] Deleting S3 Buckets"
+
+    # Get all buckets and check for our tag
+    ALL_BUCKETS=$(aws s3api list-buckets --query 'Buckets[].Name' --output text 2>/dev/null)
+    TAGGED_BUCKETS=""
+
+    for BUCKET in $ALL_BUCKETS; do
+        # Check if bucket has our tag
+        TAGS=$(aws s3api get-bucket-tagging --bucket "$BUCKET" 2>/dev/null | \
+            jq -r ".TagSet[] | select(.Key==\"${SCRIPT_TAG_KEY}\" and .Value==\"${SCRIPT_TAG_VALUE}\") | .Key" 2>/dev/null || true)
+
+        if [ "$TAGS" = "$SCRIPT_TAG_KEY" ]; then
+            TAGGED_BUCKETS="$TAGGED_BUCKETS $BUCKET"
+        fi
+    done
+
+    if [ -n "$TAGGED_BUCKETS" ]; then
+        for BUCKET in $TAGGED_BUCKETS; do
+            print_info "Removing S3 event notifications: $BUCKET"
+            aws s3api put-bucket-notification-configuration \
+                --bucket "$BUCKET" \
+                --notification-configuration '{}' \
+                --region "$REGION" 2>/dev/null || true
+
+            print_info "Emptying and deleting bucket: $BUCKET"
+            aws s3 rb "s3://${BUCKET}" --force --region "$REGION" 2>/dev/null || true
+        done
+        print_success "S3 buckets deleted"
+    else
+        print_info "No tagged S3 buckets found"
+    fi
+
+    # Step 7: Stop and Delete AWS Config (only our specific resources)
+    print_section "[7/10] Deleting AWS Config"
+
+    # Only delete the specific Config recorder created by this script
+    if aws configservice describe-configuration-recorders --region "$REGION" \
+        --configuration-recorder-names "$CONFIG_RECORDER_NAME" 2>/dev/null | grep -q "$CONFIG_RECORDER_NAME"; then
+
+        print_info "Stopping Config recorder: $CONFIG_RECORDER_NAME"
+        aws configservice stop-configuration-recorder \
+            --configuration-recorder-name "$CONFIG_RECORDER_NAME" \
+            --region "$REGION" 2>/dev/null || true
+
+        print_info "Deleting Config recorder: $CONFIG_RECORDER_NAME"
+        aws configservice delete-configuration-recorder \
+            --configuration-recorder-name "$CONFIG_RECORDER_NAME" \
+            --region "$REGION" 2>/dev/null || true
+
+        print_success "Config recorder deleted"
+    else
+        print_info "Config recorder not found: $CONFIG_RECORDER_NAME"
+    fi
+
+    # Only delete the specific delivery channel created by this script
+    if aws configservice describe-delivery-channels --region "$REGION" \
+        --delivery-channel-names "$CONFIG_DELIVERY_CHANNEL_NAME" 2>/dev/null | grep -q "$CONFIG_DELIVERY_CHANNEL_NAME"; then
+
+        print_info "Deleting delivery channel: $CONFIG_DELIVERY_CHANNEL_NAME"
+        aws configservice delete-delivery-channel \
+            --delivery-channel-name "$CONFIG_DELIVERY_CHANNEL_NAME" \
+            --region "$REGION" 2>/dev/null || true
+
+        print_success "Delivery channel deleted"
+    else
+        print_info "Delivery channel not found: $CONFIG_DELIVERY_CHANNEL_NAME"
+    fi
+
+    # Step 8: Delete IAM Roles and Policies (only those tagged by this script)
+    print_section "[8/10] Deleting IAM Roles"
+
+    # Check if AWSConfigRole exists and has our tag
+    if aws iam get-role --role-name "AWSConfigRole" 2>/dev/null >/dev/null; then
+        # Check for our tag
+        HAS_TAG=$(aws iam list-role-tags --role-name "AWSConfigRole" 2>/dev/null | \
+            jq -r ".Tags[] | select(.Key==\"${SCRIPT_TAG_KEY}\" and .Value==\"${SCRIPT_TAG_VALUE}\") | .Key" 2>/dev/null || true)
+
+        if [ "$HAS_TAG" = "$SCRIPT_TAG_KEY" ]; then
+            print_info "Deleting IAM role: AWSConfigRole"
+
+            # Detach managed policies
+            aws iam list-attached-role-policies --role-name "AWSConfigRole" 2>/dev/null | \
+                jq -r '.AttachedPolicies[].PolicyArn' | while read POLICY_ARN; do
+                if [ -n "$POLICY_ARN" ]; then
+                    aws iam detach-role-policy --role-name "AWSConfigRole" --policy-arn "$POLICY_ARN" 2>/dev/null || true
+                fi
+            done
+
+            # Delete inline policies
+            aws iam list-role-policies --role-name "AWSConfigRole" 2>/dev/null | \
+                jq -r '.PolicyNames[]' | while read POLICY_NAME; do
+                if [ -n "$POLICY_NAME" ]; then
+                    aws iam delete-role-policy --role-name "AWSConfigRole" --policy-name "$POLICY_NAME" 2>/dev/null || true
+                fi
+            done
+
+            # Delete role
+            aws iam delete-role --role-name "AWSConfigRole" 2>/dev/null || true
+            print_success "IAM role deleted"
+        else
+            print_info "AWSConfigRole exists but was not created by this script (no tag) - skipping"
+        fi
+    else
+        print_info "AWSConfigRole not found"
+    fi
+
+    # Step 9: Clean up any orphaned Web ACLs
+    print_section "[9/10] Cleaning Up Orphaned Web ACLs"
+
+    WAF_ACLS=$(aws wafv2 list-web-acls --scope REGIONAL --region "$REGION" 2>/dev/null | \
+        jq -r '.WebACLs[] | select(.Name | contains("FMManagedWebACLV2")) | "\(.Name)|\(.Id)"' || true)
+
+    if [ -n "$WAF_ACLS" ]; then
+        echo "$WAF_ACLS" | while IFS='|' read NAME ID; do
+            if [ -n "$NAME" ] && [ -n "$ID" ]; then
+                print_info "Checking Web ACL: $NAME"
+
+                # Check if managed by FMS
+                MANAGED_BY_FMS=$(aws wafv2 get-web-acl --scope REGIONAL --region "$REGION" \
+                    --name "$NAME" --id "$ID" 2>/dev/null | jq -r '.WebACL.ManagedByFirewallManager' || echo "false")
+
+                if [ "$MANAGED_BY_FMS" = "false" ]; then
+                    print_info "Deleting orphaned Web ACL: $NAME"
+                    LOCK_TOKEN=$(aws wafv2 get-web-acl --scope REGIONAL --region "$REGION" \
+                        --name "$NAME" --id "$ID" | jq -r '.LockToken')
+                    aws wafv2 delete-web-acl --scope REGIONAL --region "$REGION" \
+                        --name "$NAME" --id "$ID" --lock-token "$LOCK_TOKEN" 2>/dev/null || true
+                fi
+            fi
+        done
+        print_success "Orphaned Web ACLs cleaned"
+    else
+        print_info "No orphaned Web ACLs found"
+    fi
+
+    # Step 10: Delete Lambda Event Source Mappings for CloudTrail
+    print_section "[10/10] Cleaning Up Lambda Event Source Mappings"
+
+    # Find the Lambda function
+    LAMBDA_FUNC=$(aws lambda list-functions --region "$REGION" \
+        --query "Functions[?contains(FunctionName, 'elastic-serverless-forwar')].FunctionName" \
+        --output text 2>/dev/null | head -1)
+
+    if [ -n "$LAMBDA_FUNC" ]; then
+        # Find CloudTrail event source mapping
+        CT_MAPPING=$(aws lambda list-event-source-mappings \
+            --function-name "$LAMBDA_FUNC" \
+            --region "$REGION" \
+            --query "EventSourceMappings[?contains(EventSourceArn, 'aws-cloudtrail-waf')].UUID" \
+            --output text 2>/dev/null)
+
+        if [ -n "$CT_MAPPING" ] && [ "$CT_MAPPING" != "None" ]; then
+            print_info "Deleting CloudTrail Lambda event source mapping: $CT_MAPPING"
+            aws lambda delete-event-source-mapping --uuid "$CT_MAPPING" --region "$REGION" 2>/dev/null || true
+            print_success "Lambda event source mapping deleted"
+        else
+            print_info "No CloudTrail event source mapping found"
+        fi
+    else
+        print_info "No Lambda function found"
+    fi
+
+    print_section "Cleanup Complete"
+
+    print_success "All resources have been deleted"
+    echo ""
+    echo "Remaining resources (not deleted):"
+    echo "  • AWS Organizations"
+    echo "  • Firewall Manager administrator account"
+    echo "  • Any resources not created by setup-production.sh"
+    echo ""
+
+    exit 0
+fi
+
 echo ""
 echo "╔════════════════════════════════════════════════════════════╗"
 echo "║   AWS Firewall Manager to Elastic - Production Setup      ║"
@@ -30,6 +475,15 @@ echo ""
 REGION="us-east-1"
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 CURRENT_USER=$(aws sts get-caller-identity --query Arn --output text)
+
+# Resource tagging - ALL resources created by this script will have these tags
+SCRIPT_TAG_KEY="ManagedBy"
+SCRIPT_TAG_VALUE="FMS-WAF-Setup-Script"
+RESOURCE_TAGS="Key=${SCRIPT_TAG_KEY},Value=${SCRIPT_TAG_VALUE}"
+
+# Unique naming for Config resources to avoid conflicts
+CONFIG_RECORDER_NAME="FMS-WAF-ConfigRecorder"
+CONFIG_DELIVERY_CHANNEL_NAME="FMS-WAF-DeliveryChannel"
 
 # Pre-flight checks for AWS Organizations and Firewall Manager
 print_section "Pre-Flight Checks"
@@ -180,28 +634,19 @@ if [[ ! "$S3_BUCKET" =~ ^aws-waf-logs- ]]; then
     echo "Adjusted bucket name to: $S3_BUCKET"
 fi
 
-# Auto-remediation configuration
-echo ""
-echo "Automatic Remediation:"
-echo "[1] Monitor only (no auto-remediation) - RECOMMENDED"
-echo "[2] Auto-remediate non-compliant resources"
-echo ""
-
-read -p "Select option [default: 1]: " REMEDIATION_CHOICE
-REMEDIATION_CHOICE=${REMEDIATION_CHOICE:-1}
-
-if [ "$REMEDIATION_CHOICE" = "2" ]; then
-    AUTO_REMEDIATE=true
-    REMEDIATION_ENABLED="Enabled - Auto-protect all ALBs"
-else
-    AUTO_REMEDIATE=false
-    REMEDIATION_ENABLED="Disabled - Monitor only"
-fi
-
 echo ""
 read -p "Elasticsearch URL (e.g., https://xxx.elastic-cloud.com:443 or https://your-es-host:9200): " ELASTIC_ENDPOINT
 read -p "Elastic API Key: " -s ELASTIC_API_KEY
 echo ""
+
+# Ensure Elasticsearch URL includes port (required for Lambda connectivity)
+if [[ "$ELASTIC_ENDPOINT" =~ ^https:// ]] && [[ ! "$ELASTIC_ENDPOINT" =~ :[0-9]+$ ]]; then
+    ELASTIC_ENDPOINT="${ELASTIC_ENDPOINT}:443"
+    print_info "Added default HTTPS port: $ELASTIC_ENDPOINT"
+elif [[ "$ELASTIC_ENDPOINT" =~ ^http:// ]] && [[ ! "$ELASTIC_ENDPOINT" =~ :[0-9]+$ ]]; then
+    ELASTIC_ENDPOINT="${ELASTIC_ENDPOINT}:9200"
+    print_info "Added default HTTP port: $ELASTIC_ENDPOINT"
+fi
 
 # Summary
 print_section "Configuration Summary"
@@ -210,7 +655,6 @@ echo "Region:            $REGION"
 echo "Admin Account:     $ACCOUNT_ID"
 echo "Policy Name:       $POLICY_NAME"
 echo "Policy Scope:      $SCOPE_DESCRIPTION"
-echo "Auto-Remediation:  $REMEDIATION_ENABLED"
 echo "S3 Bucket:         $S3_BUCKET"
 echo "Elasticsearch URL: $ELASTIC_ENDPOINT"
 echo ""
@@ -221,8 +665,174 @@ if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# Step 1: Set Firewall Manager Administrator
-print_section "[1/8] Setting Firewall Manager Administrator Account"
+# Step 1: Enable AWS Config (Required for Firewall Manager)
+print_section "[1/9] Enabling AWS Config"
+
+print_info "Checking if AWS Config is enabled..."
+
+# Check if OUR specific configuration recorder exists
+OUR_RECORDER=$(aws configservice describe-configuration-recorders --region "$REGION" \
+    --configuration-recorder-names "$CONFIG_RECORDER_NAME" 2>/dev/null | \
+    jq -r ".ConfigurationRecorders[] | select(.name==\"${CONFIG_RECORDER_NAME}\") | .name" || echo "")
+
+# Check if ANY Config recorder exists
+ANY_RECORDER=$(aws configservice describe-configuration-recorders --region "$REGION" 2>/dev/null | \
+    jq -r '.ConfigurationRecorders | length' || echo "0")
+
+if [ -n "$OUR_RECORDER" ]; then
+    print_success "Our Config recorder is already enabled: $CONFIG_RECORDER_NAME"
+elif [ "$ANY_RECORDER" != "0" ]; then
+    print_success "AWS Config is already enabled (existing recorder found)"
+    print_info "This script will use the existing Config setup"
+else
+    print_warning "AWS Config is not enabled - this is REQUIRED for Firewall Manager"
+    echo ""
+    echo "Setting up AWS Config..."
+
+    # Create S3 bucket for Config
+    CONFIG_BUCKET="aws-config-bucket-${ACCOUNT_ID}"
+
+    if ! aws s3 ls "s3://${CONFIG_BUCKET}" 2>/dev/null; then
+        if [ "$REGION" = "us-east-1" ]; then
+            aws s3 mb "s3://${CONFIG_BUCKET}" --region "$REGION"
+        else
+            aws s3 mb "s3://${CONFIG_BUCKET}" --region "$REGION" \
+                --create-bucket-configuration LocationConstraint="$REGION"
+        fi
+
+        # Tag the bucket
+        aws s3api put-bucket-tagging --bucket "$CONFIG_BUCKET" \
+            --tagging "TagSet=[{${RESOURCE_TAGS}}]"
+
+        print_success "Created Config S3 bucket: $CONFIG_BUCKET"
+    fi
+
+    # Add bucket policy to allow AWS Config to write
+    cat > /tmp/config-bucket-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AWSConfigBucketPermissionsCheck",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "config.amazonaws.com"
+      },
+      "Action": "s3:GetBucketAcl",
+      "Resource": "arn:aws:s3:::${CONFIG_BUCKET}"
+    },
+    {
+      "Sid": "AWSConfigBucketExistenceCheck",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "config.amazonaws.com"
+      },
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::${CONFIG_BUCKET}"
+    },
+    {
+      "Sid": "AWSConfigBucketDelivery",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "config.amazonaws.com"
+      },
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::${CONFIG_BUCKET}/AWSLogs/${ACCOUNT_ID}/Config/*",
+      "Condition": {
+        "StringEquals": {
+          "s3:x-amz-acl": "bucket-owner-full-control"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+    aws s3api put-bucket-policy \
+        --bucket "$CONFIG_BUCKET" \
+        --policy file:///tmp/config-bucket-policy.json
+
+    rm /tmp/config-bucket-policy.json
+
+    # Create IAM role for Config
+    CONFIG_ROLE_NAME="AWSConfigRole"
+
+    if ! aws iam get-role --role-name "$CONFIG_ROLE_NAME" 2>/dev/null; then
+        # Create trust policy
+        cat > /tmp/config-trust-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "config.amazonaws.com"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+        aws iam create-role \
+            --role-name "$CONFIG_ROLE_NAME" \
+            --assume-role-policy-document file:///tmp/config-trust-policy.json \
+            --tags "${RESOURCE_TAGS}" > /dev/null
+
+        aws iam attach-role-policy \
+            --role-name "$CONFIG_ROLE_NAME" \
+            --policy-arn "arn:aws:iam::aws:policy/service-role/AWS_ConfigRole"
+
+        # Add S3 permissions
+        cat > /tmp/config-s3-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetBucketVersioning", "s3:PutObject", "s3:GetObject"],
+      "Resource": ["arn:aws:s3:::${CONFIG_BUCKET}/*", "arn:aws:s3:::${CONFIG_BUCKET}"]
+    }
+  ]
+}
+EOF
+
+        aws iam put-role-policy \
+            --role-name "$CONFIG_ROLE_NAME" \
+            --policy-name "ConfigS3Policy" \
+            --policy-document file:///tmp/config-s3-policy.json
+
+        rm /tmp/config-trust-policy.json /tmp/config-s3-policy.json
+
+        print_success "Created IAM role: $CONFIG_ROLE_NAME"
+
+        echo "Waiting for IAM role to propagate..."
+        sleep 10
+    fi
+
+    CONFIG_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${CONFIG_ROLE_NAME}"
+
+    # Create configuration recorder (only record ALBs to avoid CloudTrail permission issues)
+    aws configservice put-configuration-recorder \
+        --configuration-recorder name="$CONFIG_RECORDER_NAME",roleARN="$CONFIG_ROLE_ARN" \
+        --recording-group resourceTypes="AWS::ElasticLoadBalancingV2::LoadBalancer" \
+        --region "$REGION"
+
+    # Create delivery channel
+    aws configservice put-delivery-channel \
+        --delivery-channel name="$CONFIG_DELIVERY_CHANNEL_NAME",s3BucketName="$CONFIG_BUCKET" \
+        --region "$REGION"
+
+    # Start the recorder
+    aws configservice start-configuration-recorder \
+        --configuration-recorder-name "$CONFIG_RECORDER_NAME" \
+        --region "$REGION"
+
+    print_success "AWS Config enabled and started"
+fi
+
+# Step 2: Set Firewall Manager Administrator
+print_section "[2/9] Setting Firewall Manager Administrator Account"
 
 # Check if AWS Organizations has all features enabled
 print_info "Checking AWS Organizations configuration..."
@@ -334,7 +944,7 @@ else
 fi
 
 # Step 2: Create Central S3 Bucket
-print_section "[2/8] Creating Central S3 Bucket for WAF Logs"
+print_section "[3/9] Creating Central S3 Bucket for WAF Logs"
 
 if aws s3 ls "s3://${S3_BUCKET}" 2>/dev/null; then
     print_success "S3 bucket already exists: $S3_BUCKET"
@@ -345,6 +955,11 @@ else
         aws s3 mb "s3://${S3_BUCKET}" --region "$REGION" \
             --create-bucket-configuration LocationConstraint="$REGION"
     fi
+
+    # Tag the bucket
+    aws s3api put-bucket-tagging --bucket "$S3_BUCKET" \
+        --tagging "TagSet=[{${RESOURCE_TAGS}}]"
+
     print_success "Created S3 bucket: $S3_BUCKET"
 fi
 
@@ -385,7 +1000,7 @@ print_success "Applied S3 bucket policy for WAF logging"
 rm /tmp/waf-bucket-policy.json
 
 # Step 3: Create Firewall Manager WAF Policy
-print_section "[3/8] Creating Firewall Manager WAF Policy"
+print_section "[4/9] Creating Firewall Manager WAF Policy"
 
 print_info "Building WAF rule configuration for Firewall Manager..."
 
@@ -394,7 +1009,6 @@ print_info "Building WAF rule configuration for Firewall Manager..."
 cat > /tmp/fms-waf-rules.json <<'EOF_WAF_RULES'
 [
   {
-    "ruleGroupArn": null,
     "overrideAction": {"type": "NONE"},
     "managedRuleGroupIdentifier": {
       "vendorName": "AWS",
@@ -404,7 +1018,6 @@ cat > /tmp/fms-waf-rules.json <<'EOF_WAF_RULES'
     "excludeRules": []
   },
   {
-    "ruleGroupArn": null,
     "overrideAction": {"type": "NONE"},
     "managedRuleGroupIdentifier": {
       "vendorName": "AWS",
@@ -468,22 +1081,38 @@ elif [ "$SCOPE_CHOICE" = "3" ]; then
 fi
 
 # Create managed service data
-PRE_RULES=$(cat /tmp/fms-waf-rules.json | jq -c .)
+print_info "Building managed service data..."
+PRE_RULES=$(cat /tmp/fms-waf-rules.json | jq -c . || echo "")
+
+if [ -z "$PRE_RULES" ] || [ "$PRE_RULES" = "null" ]; then
+    print_error "Failed to parse WAF rules JSON"
+    echo "Check /tmp/fms-waf-rules.json for errors"
+    exit 1
+fi
 
 cat > /tmp/fms-managed-service-data.json <<EOF
 {
   "type": "WAFV2",
   "defaultAction": {"type": "ALLOW"},
   "preProcessRuleGroups": $PRE_RULES,
+  "postProcessRuleGroups": [],
   "overrideCustomerWebACLAssociation": false,
   "loggingConfiguration": {
-    "logDestinationConfigs": ["arn:aws:s3:::${S3_BUCKET}"]
+    "logDestinationConfigs": ["arn:aws:s3:::${S3_BUCKET}"],
+    "redactedFields": []
   }
 }
 EOF
 
 # Convert managed service data to a properly escaped JSON string
-MANAGED_SERVICE_DATA=$(cat /tmp/fms-managed-service-data.json | jq -c . | jq -R .)
+print_info "Preparing policy configuration..."
+MANAGED_SERVICE_DATA=$(cat /tmp/fms-managed-service-data.json | jq -c . | jq -R . || echo "")
+
+if [ -z "$MANAGED_SERVICE_DATA" ] || [ "$MANAGED_SERVICE_DATA" = "null" ]; then
+    print_error "Failed to parse managed service data JSON"
+    echo "Check /tmp/fms-managed-service-data.json for errors"
+    exit 1
+fi
 
 # Create Firewall Manager policy JSON
 cat > /tmp/fms-policy.json <<EOF
@@ -493,42 +1122,107 @@ cat > /tmp/fms-policy.json <<EOF
     "Type": "WAFV2",
     "ManagedServiceData": $MANAGED_SERVICE_DATA
   },
-  "ResourceType": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+  "ResourceType": "ResourceTypeList",
   "ResourceTypeList": ["AWS::ElasticLoadBalancingV2::LoadBalancer"],
   "ResourceTags": [],
   "ExcludeResourceTags": false,
-  "RemediationEnabled": $AUTO_REMEDIATE,
+  "RemediationEnabled": true,
+  "DeleteUnusedFMManagedResources": false,
   "IncludeMap": $INCLUDE_MAP,
   "ExcludeMap": $EXCLUDE_MAP
 }
 EOF
 
-# Check if policy already exists
-EXISTING_POLICY=$(aws fms list-policies --region "$REGION" \
-    --query "PolicyList[?PolicyName=='$POLICY_NAME'].PolicyId | [0]" --output text 2>/dev/null || echo "")
+# Check if policy already exists (handle multiple policies with same name)
+print_info "Checking for existing policies..."
+EXISTING_POLICIES=$(aws fms list-policies --region "$REGION" \
+    --query "PolicyList[?PolicyName=='$POLICY_NAME'].PolicyId" --output text 2>/dev/null | tr '\t' '\n' | grep -v "^None$" | grep -v "^$" || true)
 
-if [ -n "$EXISTING_POLICY" ] && [ "$EXISTING_POLICY" != "None" ]; then
-    print_warning "Policy already exists: $POLICY_NAME (ID: $EXISTING_POLICY)"
-    read -p "Update existing policy? (y/N): " UPDATE_POLICY
-
-    if [[ "$UPDATE_POLICY" =~ ^[Yy]$ ]]; then
-        POLICY_JSON=$(cat /tmp/fms-policy.json | jq -c .)
-        aws fms put-policy --region "$REGION" \
-            --policy "$POLICY_JSON" > /dev/null
-
-        print_success "Updated Firewall Manager policy: $POLICY_NAME"
-        POLICY_ID="$EXISTING_POLICY"
-    else
-        print_info "Keeping existing policy"
-        POLICY_ID="$EXISTING_POLICY"
-    fi
+# Count policies, handling empty results
+if [ -z "$EXISTING_POLICIES" ]; then
+    POLICY_COUNT=0
 else
-    # Create new policy
-    POLICY_JSON=$(cat /tmp/fms-policy.json | jq -c .)
-    POLICY_OUTPUT=$(aws fms put-policy --region "$REGION" \
-        --policy "$POLICY_JSON")
+    POLICY_COUNT=$(echo "$EXISTING_POLICIES" | wc -l | tr -d ' ')
+fi
+
+if [ "$POLICY_COUNT" -gt 0 ] 2>/dev/null; then
+    if [ "$POLICY_COUNT" -eq 1 ]; then
+        EXISTING_POLICY=$(echo "$EXISTING_POLICIES" | head -1)
+        print_warning "Policy already exists: $POLICY_NAME (ID: $EXISTING_POLICY)"
+        read -p "Update existing policy? (y/N): " UPDATE_POLICY
+
+        if [[ "$UPDATE_POLICY" =~ ^[Yy]$ ]]; then
+            POLICY_JSON=$(cat /tmp/fms-policy.json | jq -c .)
+            aws fms put-policy --region "$REGION" \
+                --policy "$POLICY_JSON" > /dev/null
+
+            print_success "Updated Firewall Manager policy: $POLICY_NAME"
+            POLICY_ID="$EXISTING_POLICY"
+        else
+            print_info "Keeping existing policy"
+            POLICY_ID="$EXISTING_POLICY"
+        fi
+    else
+        print_error "Found $POLICY_COUNT duplicate policies with name: $POLICY_NAME"
+        echo ""
+        echo "Policy IDs:"
+        echo "$EXISTING_POLICIES" | while read PID; do echo "  - $PID"; done
+        echo ""
+        echo "This should not happen. Delete all duplicate policies?"
+        read -p "Delete ALL duplicates and create new? (y/N): " DELETE_DUPES
+
+        if [[ "$DELETE_DUPES" =~ ^[Yy]$ ]]; then
+            echo "Deleting all duplicate policies..."
+            echo "$EXISTING_POLICIES" | while read PID; do
+                echo "  Deleting: $PID"
+                aws fms delete-policy --policy-id "$PID" --region "$REGION" --delete-all-policy-resources
+            done
+            print_success "Deleted all duplicates"
+            echo "Waiting 30 seconds for cleanup..."
+            sleep 30
+            # Continue to create new policy
+            POLICY_ID=""
+        else
+            print_error "Cannot proceed with duplicate policies. Aborted."
+            exit 1
+        fi
+    fi
+fi
+
+if [ -z "$POLICY_ID" ]; then
+    # Create new policy (no existing policy found or duplicates deleted)
+    print_info "Validating policy JSON..."
+    POLICY_JSON=$(cat /tmp/fms-policy.json | jq -c . 2>&1 || echo "")
+
+    if [ -z "$POLICY_JSON" ] || [ "$POLICY_JSON" = "null" ]; then
+        print_error "Failed to build policy JSON"
+        echo "Check /tmp/fms-policy.json for errors"
+        if [ -f /tmp/fms-policy.json ]; then
+            echo "Contents:"
+            cat /tmp/fms-policy.json
+        fi
+        exit 1
+    fi
+
+    print_info "Creating Firewall Manager policy..."
+    POLICY_OUTPUT=$(aws fms put-policy --region "$REGION" --policy "$POLICY_JSON" 2>&1)
+
+    if [ $? -ne 0 ]; then
+        print_error "Failed to create FMS policy"
+        echo "Error details:"
+        echo "$POLICY_OUTPUT"
+        exit 1
+    fi
 
     POLICY_ID=$(echo "$POLICY_OUTPUT" | jq -r '.Policy.PolicyId')
+
+    if [ -z "$POLICY_ID" ] || [ "$POLICY_ID" = "null" ]; then
+        print_error "Policy created but ID not returned"
+        echo "Output:"
+        echo "$POLICY_OUTPUT"
+        exit 1
+    fi
+
     print_success "Created Firewall Manager policy: $POLICY_NAME"
     echo "  Policy ID: $POLICY_ID"
 fi
@@ -539,11 +1233,7 @@ rm -f /tmp/fms-policy.json /tmp/fms-managed-service-data.json /tmp/fms-waf-rules
 print_info "Firewall Manager will now automatically:"
 echo "  • Scan all in-scope accounts for Application Load Balancers"
 echo "  • Create WAF Web ACLs with the configured rules"
-if [ "$AUTO_REMEDIATE" = "true" ]; then
-    echo "  • Automatically attach WAFs to non-compliant ALBs"
-else
-    echo "  • Report non-compliant ALBs (manual remediation required)"
-fi
+echo "  • Automatically attach WAFs to non-compliant ALBs"
 
 # Step 4: Firewall Manager will handle WAF associations automatically
 print_info "Note: Firewall Manager will automatically create and associate WAF Web ACLs"
@@ -551,7 +1241,7 @@ echo "  This may take several minutes. You can monitor progress in the FMS conso
 echo ""
 
 # Step 4: Create SQS Queue for S3 Event Notifications
-print_section "[4/6] Creating SQS Queue for S3 Event Notifications"
+print_section "[5/9] Creating SQS Queue for S3 Event Notifications"
 
 SQS_QUEUE_NAME="aws-waf-logs-queue"
 
@@ -559,7 +1249,7 @@ SQS_QUEUE_NAME="aws-waf-logs-queue"
 EXISTING_QUEUE=$(aws sqs get-queue-url --queue-name "$SQS_QUEUE_NAME" --region "$REGION" 2>/dev/null || echo "")
 
 if [ -n "$EXISTING_QUEUE" ]; then
-    QUEUE_URL=$(echo "$EXISTING_QUEUE" | grep -o '"QueueUrl": "[^"]*"' | sed 's/"QueueUrl": "\(.*\)"/\1/')
+    QUEUE_URL=$(echo "$EXISTING_QUEUE" | grep -o '"QueueUrl": "[^"]*"' | sed 's/"QueueUrl": "\(.*\)"/\1/' || true)
     print_success "SQS queue already exists: $SQS_QUEUE_NAME"
 else
     # Create SQS queue
@@ -620,7 +1310,7 @@ print_success "Applied SQS queue policy for S3 notifications"
 rm /tmp/sqs-policy.json
 
 # Step 5: Deploy Elastic Serverless Forwarder (via CloudFormation/SAM)
-print_section "[5/6] Deploying Elastic Serverless Forwarder"
+print_section "[6/9] Deploying Elastic Serverless Forwarder"
 
 STACK_NAME="elastic-serverless-forwarder"
 CONFIG_S3_KEY="elastic-forwarder/config.yaml"
@@ -637,18 +1327,20 @@ if [ -n "$EXISTING_SECRET" ]; then
     print_success "Secrets Manager secret already exists: $SECRET_NAME"
 
     # Update the secret value
+    # Note: Elastic Serverless Forwarder requires FLAT JSON structure (no nested keys)
     aws secretsmanager update-secret \
         --secret-id "$SECRET_NAME" \
-        --secret-string "{\"elasticsearch\":{\"url\":\"${ELASTIC_ENDPOINT}\",\"api_key\":\"${ELASTIC_API_KEY}\"}}" \
+        --secret-string "{\"url\":\"${ELASTIC_ENDPOINT}\",\"api_key\":\"${ELASTIC_API_KEY}\"}" \
         --region "$REGION" > /dev/null
 
     print_success "Updated Elastic credentials in Secrets Manager"
 else
     # Create new secret
+    # Note: Elastic Serverless Forwarder requires FLAT JSON structure (no nested keys)
     aws secretsmanager create-secret \
         --name "$SECRET_NAME" \
         --description "Elastic Serverless Forwarder credentials" \
-        --secret-string "{\"elasticsearch\":{\"url\":\"${ELASTIC_ENDPOINT}\",\"api_key\":\"${ELASTIC_API_KEY}\"}}" \
+        --secret-string "{\"url\":\"${ELASTIC_ENDPOINT}\",\"api_key\":\"${ELASTIC_API_KEY}\"}" \
         --region "$REGION" > /dev/null
 
     print_success "Created Elastic credentials in Secrets Manager"
@@ -658,6 +1350,9 @@ SECRET_ARN=$(aws secretsmanager describe-secret --secret-id "$SECRET_NAME" --reg
 echo "  Secret ARN: $SECRET_ARN"
 
 # Create forwarder configuration file
+# Note: The Elastic Serverless Forwarder uses AWS Secrets Manager ARN format
+# for secret references, NOT shell variable syntax like ${var}
+# Format: arn:aws:secretsmanager:region:account:secret:name-suffix:json.key
 print_info "Creating forwarder configuration..."
 
 cat > /tmp/forwarder-config.yaml <<EOF
@@ -667,8 +1362,8 @@ inputs:
     outputs:
       - type: "elasticsearch"
         args:
-          elasticsearch_url: "\${elasticsearch.url}"
-          api_key: "\${elasticsearch.api_key}"
+          elasticsearch_url: "${SECRET_ARN}:url"
+          api_key: "${SECRET_ARN}:api_key"
           es_datastream_name: "logs-aws.waf-default"
           batch_max_actions: 500
           batch_max_bytes: 10485760
@@ -733,7 +1428,14 @@ else
         --region eu-central-1 \
         --output json)
 
-    TEMPLATE_ID=$(echo "$TEMPLATE_RESPONSE" | jq -r '.TemplateId')
+    TEMPLATE_ID=$(echo "$TEMPLATE_RESPONSE" | jq -r '.TemplateId' || echo "")
+
+    if [ -z "$TEMPLATE_ID" ] || [ "$TEMPLATE_ID" = "null" ]; then
+        print_error "Failed to get template ID"
+        echo "Response:"
+        echo "$TEMPLATE_RESPONSE"
+        exit 1
+    fi
 
     print_info "Template ID: $TEMPLATE_ID"
     print_info "Waiting for SAR template to be ready..."
@@ -816,11 +1518,83 @@ echo "  Lambda Function: $LAMBDA_NAME"
 echo "  Lambda ARN: $LAMBDA_ARN"
 echo "  CloudFormation Stack: $STACK_NAME"
 
+# Grant Lambda permission to read WAF logs from S3
+# The SAR template only grants access to the config file, not the WAF logs
+print_info "Granting Lambda S3 read permissions for WAF logs..."
+
+LAMBDA_ROLE_ARN=$(aws lambda get-function-configuration \
+    --function-name "$LAMBDA_ARN" \
+    --region "$REGION" \
+    --query 'Role' \
+    --output text)
+
+LAMBDA_ROLE_NAME=$(echo "$LAMBDA_ROLE_ARN" | sed 's|.*/||')
+
+# Get existing policy and add S3 read permissions
+EXISTING_POLICY_NAME=$(aws iam list-role-policies \
+    --role-name "$LAMBDA_ROLE_NAME" \
+    --query 'PolicyNames[0]' \
+    --output text 2>/dev/null || echo "")
+
+if [ -n "$EXISTING_POLICY_NAME" ] && [ "$EXISTING_POLICY_NAME" != "None" ]; then
+    # Get existing policy
+    EXISTING_POLICY=$(aws iam get-role-policy \
+        --role-name "$LAMBDA_ROLE_NAME" \
+        --policy-name "$EXISTING_POLICY_NAME" \
+        --query 'PolicyDocument' \
+        --output json)
+
+    # Check if S3 bucket-wide access already exists
+    if echo "$EXISTING_POLICY" | grep -q "arn:aws:s3:::${S3_BUCKET}/\*"; then
+        print_success "Lambda already has S3 read permissions for WAF logs"
+    else
+        # Add S3 read permissions for the entire bucket (WAF logs)
+        UPDATED_POLICY=$(echo "$EXISTING_POLICY" | jq --arg bucket "arn:aws:s3:::${S3_BUCKET}/*" '.Statement += [{
+            "Action": ["s3:GetObject", "s3:HeadObject"],
+            "Resource": $bucket,
+            "Effect": "Allow"
+        }]')
+
+        aws iam put-role-policy \
+            --role-name "$LAMBDA_ROLE_NAME" \
+            --policy-name "$EXISTING_POLICY_NAME" \
+            --policy-document "$UPDATED_POLICY"
+
+        print_success "Added S3 read permissions for WAF logs bucket"
+    fi
+else
+    # Create new inline policy for S3 access
+    cat > /tmp/lambda-s3-policy.json <<EOF
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Action": ["s3:GetObject", "s3:HeadObject"],
+            "Resource": "arn:aws:s3:::${S3_BUCKET}/*",
+            "Effect": "Allow"
+        }
+    ]
+}
+EOF
+
+    aws iam put-role-policy \
+        --role-name "$LAMBDA_ROLE_NAME" \
+        --policy-name "waf-logs-s3-access" \
+        --policy-document file:///tmp/lambda-s3-policy.json
+
+    rm /tmp/lambda-s3-policy.json
+    print_success "Created S3 read policy for WAF logs bucket"
+fi
+
 # Step 6: Configure S3 → SQS Event Notifications
-print_section "[6/6] Configuring S3 → SQS Event Notifications"
+print_section "[7/9] Configuring S3 → SQS Event Notifications"
 
 # Configure S3 to send notifications to SQS
 print_info "Configuring S3 to send events to SQS..."
+
+# Firewall Manager uses the policy ID as the S3 prefix for WAF logging
+# The log path is: s3://bucket/{POLICY_ID}/AWSLogs/...
+print_info "Using FMS policy ID as S3 prefix: ${POLICY_ID}"
 
 cat > /tmp/s3-notification.json <<EOF
 {
@@ -834,7 +1608,7 @@ cat > /tmp/s3-notification.json <<EOF
           "FilterRules": [
             {
               "Name": "prefix",
-              "Value": "AWSLogs/"
+              "Value": "${POLICY_ID}/AWSLogs/"
             }
           ]
         }
@@ -876,6 +1650,277 @@ rm /tmp/s3-notification.json
 print_info "Note: CloudFormation automatically configured Lambda → SQS event source mapping"
 print_success "Pipeline configured: S3 → SQS → Lambda → Elastic"
 
+# Step 8: Setup CloudTrail for WAF API Audit Events
+print_section "[8/9] Setting Up CloudTrail for WAF API Audit"
+
+TRAIL_NAME="waf-api-audit-trail"
+CLOUDTRAIL_QUEUE_NAME="aws-cloudtrail-waf-events-queue"
+
+print_info "Creating CloudTrail trail for WAF management API events..."
+
+# Update bucket policy to allow CloudTrail
+print_info "Updating S3 bucket policy for CloudTrail..."
+
+cat > /tmp/bucket-policy.json <<EOF
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AWSLogDeliveryWrite",
+            "Effect": "Allow",
+            "Principal": {
+                "Service": "delivery.logs.amazonaws.com"
+            },
+            "Action": "s3:PutObject",
+            "Resource": "arn:aws:s3:::${S3_BUCKET}/AWSLogs/*",
+            "Condition": {
+                "StringEquals": {
+                    "s3:x-amz-acl": "bucket-owner-full-control"
+                }
+            }
+        },
+        {
+            "Sid": "AWSLogDeliveryAclCheck",
+            "Effect": "Allow",
+            "Principal": {
+                "Service": "delivery.logs.amazonaws.com"
+            },
+            "Action": "s3:GetBucketAcl",
+            "Resource": "arn:aws:s3:::${S3_BUCKET}"
+        },
+        {
+            "Sid": "AWSCloudTrailAclCheck",
+            "Effect": "Allow",
+            "Principal": {
+                "Service": "cloudtrail.amazonaws.com"
+            },
+            "Action": "s3:GetBucketAcl",
+            "Resource": "arn:aws:s3:::${S3_BUCKET}",
+            "Condition": {
+                "StringEquals": {
+                    "AWS:SourceArn": "arn:aws:cloudtrail:${REGION}:${ACCOUNT_ID}:trail/${TRAIL_NAME}"
+                }
+            }
+        },
+        {
+            "Sid": "AWSCloudTrailWrite",
+            "Effect": "Allow",
+            "Principal": {
+                "Service": "cloudtrail.amazonaws.com"
+            },
+            "Action": "s3:PutObject",
+            "Resource": "arn:aws:s3:::${S3_BUCKET}/cloudtrail/AWSLogs/${ACCOUNT_ID}/*",
+            "Condition": {
+                "StringEquals": {
+                    "s3:x-amz-acl": "bucket-owner-full-control",
+                    "AWS:SourceArn": "arn:aws:cloudtrail:${REGION}:${ACCOUNT_ID}:trail/${TRAIL_NAME}"
+                }
+            }
+        }
+    ]
+}
+EOF
+
+aws s3api put-bucket-policy --bucket "$S3_BUCKET" --policy file:///tmp/bucket-policy.json
+rm /tmp/bucket-policy.json
+print_success "Updated S3 bucket policy for CloudTrail"
+
+# Check if trail already exists
+EXISTING_TRAIL=$(aws cloudtrail describe-trails --trail-name-list "$TRAIL_NAME" --region "$REGION" 2>/dev/null | jq -r '.trailList[0].Name // empty')
+
+if [ -n "$EXISTING_TRAIL" ]; then
+    print_success "CloudTrail trail already exists: $TRAIL_NAME"
+else
+    print_info "Creating CloudTrail trail..."
+    aws cloudtrail create-trail \
+        --name "$TRAIL_NAME" \
+        --s3-bucket-name "$S3_BUCKET" \
+        --s3-key-prefix "cloudtrail" \
+        --is-multi-region-trail \
+        --region "$REGION" > /dev/null
+
+    print_success "Created CloudTrail trail: $TRAIL_NAME"
+fi
+
+# Configure event selectors for write-only management events
+print_info "Configuring event selectors (write-only management events)..."
+aws cloudtrail put-event-selectors \
+    --trail-name "$TRAIL_NAME" \
+    --region "$REGION" \
+    --event-selectors '[{"ReadWriteType":"WriteOnly","IncludeManagementEvents":true,"DataResources":[]}]' > /dev/null
+
+# Start the trail
+aws cloudtrail start-logging --name "$TRAIL_NAME" --region "$REGION" 2>/dev/null || true
+print_success "CloudTrail trail configured and started"
+
+# Create SQS queue for CloudTrail events
+print_info "Creating SQS queue for CloudTrail events..."
+
+EXISTING_CT_QUEUE=$(aws sqs get-queue-url --queue-name "$CLOUDTRAIL_QUEUE_NAME" --region "$REGION" 2>/dev/null | jq -r '.QueueUrl // empty')
+
+if [ -n "$EXISTING_CT_QUEUE" ]; then
+    CLOUDTRAIL_QUEUE_URL="$EXISTING_CT_QUEUE"
+    print_success "SQS queue already exists: $CLOUDTRAIL_QUEUE_NAME"
+else
+    CLOUDTRAIL_QUEUE_URL=$(aws sqs create-queue \
+        --queue-name "$CLOUDTRAIL_QUEUE_NAME" \
+        --region "$REGION" \
+        --attributes '{"VisibilityTimeout":"910","MessageRetentionPeriod":"1209600"}' \
+        --query 'QueueUrl' \
+        --output text)
+    print_success "Created SQS queue: $CLOUDTRAIL_QUEUE_NAME"
+fi
+
+CLOUDTRAIL_QUEUE_ARN=$(aws sqs get-queue-attributes \
+    --queue-url "$CLOUDTRAIL_QUEUE_URL" \
+    --attribute-names QueueArn \
+    --region "$REGION" \
+    --query 'Attributes.QueueArn' \
+    --output text)
+
+echo "  Queue ARN: $CLOUDTRAIL_QUEUE_ARN"
+
+# Set SQS policy to allow S3 to send messages
+cat > /tmp/cloudtrail-sqs-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "s3.amazonaws.com"
+      },
+      "Action": "SQS:SendMessage",
+      "Resource": "${CLOUDTRAIL_QUEUE_ARN}",
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceAccount": "${ACCOUNT_ID}"
+        },
+        "ArnLike": {
+          "aws:SourceArn": "arn:aws:s3:::${S3_BUCKET}"
+        }
+      }
+    }
+  ]
+}
+EOF
+
+CT_SQS_POLICY=$(cat /tmp/cloudtrail-sqs-policy.json | jq -c .)
+
+aws sqs set-queue-attributes \
+    --queue-url "$CLOUDTRAIL_QUEUE_URL" \
+    --attributes "{\"Policy\":$(echo "$CT_SQS_POLICY" | jq -R .)}" \
+    --region "$REGION"
+
+rm /tmp/cloudtrail-sqs-policy.json
+print_success "Configured SQS queue policy for S3 notifications"
+
+# Step 9: Update S3 Notifications and Forwarder Config for CloudTrail
+print_section "[9/9] Configuring CloudTrail Event Pipeline"
+
+# Update S3 notification to include both WAF logs AND CloudTrail
+print_info "Updating S3 event notifications to include CloudTrail..."
+
+cat > /tmp/s3-notification.json <<EOF
+{
+  "QueueConfigurations": [
+    {
+      "Id": "WAFLogsToSQS",
+      "QueueArn": "${QUEUE_ARN}",
+      "Events": ["s3:ObjectCreated:*"],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            {
+              "Name": "prefix",
+              "Value": "${POLICY_ID}/AWSLogs/"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Id": "CloudTrailToSQS",
+      "QueueArn": "${CLOUDTRAIL_QUEUE_ARN}",
+      "Events": ["s3:ObjectCreated:*"],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            {
+              "Name": "prefix",
+              "Value": "cloudtrail/AWSLogs/"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
+EOF
+
+aws s3api put-bucket-notification-configuration \
+    --bucket "$S3_BUCKET" \
+    --notification-configuration file:///tmp/s3-notification.json \
+    --region "$REGION"
+
+rm /tmp/s3-notification.json
+print_success "Updated S3 event notifications for WAF logs and CloudTrail"
+
+# Add Lambda event source mapping for CloudTrail queue
+print_info "Adding Lambda event source mapping for CloudTrail queue..."
+
+EXISTING_CT_MAPPING=$(aws lambda list-event-source-mappings \
+    --function-name "$LAMBDA_ARN" \
+    --event-source-arn "$CLOUDTRAIL_QUEUE_ARN" \
+    --region "$REGION" \
+    --query 'EventSourceMappings[0].UUID' \
+    --output text 2>/dev/null)
+
+if [ -n "$EXISTING_CT_MAPPING" ] && [ "$EXISTING_CT_MAPPING" != "None" ]; then
+    print_success "Lambda event source mapping already exists"
+else
+    aws lambda create-event-source-mapping \
+        --function-name "$LAMBDA_ARN" \
+        --event-source-arn "$CLOUDTRAIL_QUEUE_ARN" \
+        --batch-size 10 \
+        --region "$REGION" > /dev/null
+
+    print_success "Created Lambda event source mapping for CloudTrail queue"
+fi
+
+# Update forwarder config to include CloudTrail input
+print_info "Updating forwarder configuration with CloudTrail input..."
+
+cat > /tmp/forwarder-config.yaml <<EOF
+inputs:
+  - type: "s3-sqs"
+    id: "${QUEUE_ARN}"
+    outputs:
+      - type: "elasticsearch"
+        args:
+          elasticsearch_url: "${SECRET_ARN}:url"
+          api_key: "${SECRET_ARN}:api_key"
+          es_datastream_name: "logs-aws.waf-default"
+          batch_max_actions: 500
+          batch_max_bytes: 10485760
+  - type: "s3-sqs"
+    id: "${CLOUDTRAIL_QUEUE_ARN}"
+    outputs:
+      - type: "elasticsearch"
+        args:
+          elasticsearch_url: "${SECRET_ARN}:url"
+          api_key: "${SECRET_ARN}:api_key"
+          es_datastream_name: "logs-aws.cloudtrail-default"
+          batch_max_actions: 500
+          batch_max_bytes: 10485760
+EOF
+
+aws s3 cp /tmp/forwarder-config.yaml "s3://${S3_BUCKET}/${CONFIG_S3_KEY}" --region "$REGION" > /dev/null
+rm /tmp/forwarder-config.yaml
+
+print_success "Updated forwarder configuration with CloudTrail input"
+print_success "CloudTrail pipeline configured: CloudTrail → S3 → SQS → Lambda → Elastic"
+
 # Final Summary
 print_section "Setup Complete!"
 
@@ -884,26 +1929,34 @@ cat <<EOF
 ║   AWS Firewall Manager to Elastic - Successfully Configured!║
 ╚════════════════════════════════════════════════════════════╝
 
-Architecture Flow:
-  Firewall Manager → ALBs (Multi-Account) → WAF → S3 → SQS → Lambda → Elastic
+Architecture Flows:
+  WAF Logs:    Firewall Manager → ALBs → WAF → S3 → SQS → Lambda → Elastic
+  Audit Logs:  CloudTrail → S3 → SQS → Lambda → Elastic
 
 Resources Created:
   ✓ Firewall Manager Administrator: $ACCOUNT_ID
   ✓ Organization: $ORG_ID
   ✓ FMS Policy: $POLICY_NAME (ID: $POLICY_ID)
   ✓ Policy Scope: $SCOPE_DESCRIPTION
-  ✓ Auto-Remediation: $REMEDIATION_ENABLED
   ✓ Central S3 bucket: ${S3_BUCKET}
-  ✓ SQS Queue: $SQS_QUEUE_NAME
+  ✓ WAF Logs SQS Queue: $SQS_QUEUE_NAME
+  ✓ CloudTrail SQS Queue: $CLOUDTRAIL_QUEUE_NAME
+  ✓ CloudTrail Trail: $TRAIL_NAME
   ✓ AWS Secrets Manager: $SECRET_NAME
   ✓ Elastic Serverless Forwarder (CloudFormation): $STACK_NAME
   ✓ Lambda Function: ${LAMBDA_NAME}
   ✓ Configuration: s3://${S3_BUCKET}/${CONFIG_S3_KEY}
-  ✓ Event pipeline: S3 → SQS → Lambda configured
+  ✓ WAF logs pipeline: S3 → SQS → Lambda configured
+  ✓ CloudTrail pipeline: S3 → SQS → Lambda configured
 
 WAF Rules Deployed via Firewall Manager:
   • AWS Managed Rules - Common Rule Set (OWASP Top 10)
   • AWS Managed Rules - Known Bad Inputs
+
+CloudTrail Auditing:
+  • Captures write-only management events (create, update, delete)
+  • Monitors WAF and Firewall Manager API calls
+  • Detects: DeleteWebACL, DeleteRule, UpdateWebACL, etc.
 
 Note: Rate limiting rules require custom rule groups in Firewall Manager.
       These can be added via the FMS console after setup if needed.
@@ -911,26 +1964,18 @@ Note: Rate limiting rules require custom rule groups in Firewall Manager.
 What Happens Next:
   1. Firewall Manager scans all in-scope accounts
   2. Detects Application Load Balancers without WAF protection
-EOF
-
-if [ "$AUTO_REMEDIATE" = "true" ]; then
-    cat <<EOF
   3. Automatically creates WAF Web ACLs and attaches them to ALBs
   4. New ALBs created in the future will be automatically protected
 EOF
-else
-    cat <<EOF
-  3. Reports non-compliant resources (manual remediation required)
-  4. You'll need to manually review and remediate non-compliant ALBs
-EOF
-fi
 
 cat <<EOF
-  5. WAF logs flow to S3: s3://${S3_BUCKET}/AWSLogs/
-  6. S3 sends event notifications to SQS queue
-  7. Lambda polls SQS and processes WAF logs
-  8. Logs are forwarded to Elastic
-  9. View logs in Kibana under index: logs-aws.waf-default
+  5. WAF logs flow to S3: s3://${S3_BUCKET}/${POLICY_ID}/AWSLogs/
+  6. CloudTrail logs flow to S3: s3://${S3_BUCKET}/cloudtrail/AWSLogs/
+  7. S3 sends event notifications to respective SQS queues
+  8. Lambda polls SQS and processes logs
+  9. Logs are forwarded to Elastic
+  10. View WAF logs in Kibana: logs-aws.waf-default
+  11. View CloudTrail logs in Kibana: logs-aws.cloudtrail-default
 
 Centralized Management Benefits:
   ✓ Consistent WAF policies across ALL accounts in organization
@@ -938,10 +1983,14 @@ Centralized Management Benefits:
   ✓ Centralized compliance monitoring
   ✓ Policy updates apply organization-wide
   ✓ Prevent policy drift and unauthorized changes
+  ✓ Audit trail for WAF configuration changes
 
 Monitoring & Management:
   • Firewall Manager Console:
     https://console.aws.amazon.com/wafv2/fmsv2/policies?region=${REGION}
+
+  • CloudTrail Console:
+    https://console.aws.amazon.com/cloudtrail/home?region=${REGION}
 
   • View Policy Compliance:
     aws fms get-compliance-detail --policy-id $POLICY_ID --member-account <ACCOUNT_ID> --region $REGION
@@ -950,23 +1999,25 @@ Monitoring & Management:
     aws fms list-compliance-status --policy-id $POLICY_ID --region $REGION
 
   • CloudWatch Logs (Lambda): /aws/lambda/${LAMBDA_NAME}
-  • S3 Logs: s3://${S3_BUCKET}/AWSLogs/
-  • SQS Queue: $SQS_QUEUE_NAME (Monitor queue depth and age)
-  • SQS Queue URL: $QUEUE_URL
-  • Elastic Index: logs-aws.waf-default
+  • WAF Logs S3 Path: s3://${S3_BUCKET}/${POLICY_ID}/AWSLogs/
+  • CloudTrail S3 Path: s3://${S3_BUCKET}/cloudtrail/AWSLogs/
+  • WAF SQS Queue: $SQS_QUEUE_NAME
+  • CloudTrail SQS Queue: $CLOUDTRAIL_QUEUE_NAME
+  • Elastic Indexes: logs-aws.waf-default, logs-aws.cloudtrail-default
 
 Testing:
   1. Wait 10-15 minutes for Firewall Manager to scan and remediate
   2. Check FMS console for compliance status
   3. Send requests to any protected ALB
-  4. WAF logs appear in S3 within 5 minutes: s3://${S3_BUCKET}/AWSLogs/
-  5. S3 sends notifications to SQS queue
+  4. WAF logs appear in S3 within 5 minutes
+  5. CloudTrail logs appear within 15 minutes
   6. Verify SQS messages:
      aws sqs get-queue-attributes --queue-url $QUEUE_URL --attribute-names ApproximateNumberOfMessages
+     aws sqs get-queue-attributes --queue-url $CLOUDTRAIL_QUEUE_URL --attribute-names ApproximateNumberOfMessages
   7. Lambda automatically polls SQS and processes messages
   8. Check Lambda logs for processing:
      aws logs tail /aws/lambda/${LAMBDA_NAME} --follow
-  9. Verify logs in Kibana Discover (index: logs-aws.waf-default)
+  9. Verify logs in Kibana Discover
 
 Next Steps:
   1. Monitor compliance in Firewall Manager console
@@ -979,3 +2030,154 @@ Next Steps:
 EOF
 
 print_success "Firewall Manager centralized WAF management is now active!"
+
+# Final Resource Summary
+print_section "Complete AWS Resources Summary"
+
+echo "The following AWS resources were created/configured:"
+echo ""
+
+# IAM Resources
+echo -e "${YELLOW}IAM Resources:${NC}"
+if aws iam get-role --role-name "AWSConfigRole" 2>/dev/null > /dev/null; then
+    echo "  • IAM Role: AWSConfigRole"
+    echo "    - Attached Policies:"
+    aws iam list-attached-role-policies --role-name "AWSConfigRole" 2>/dev/null | \
+        jq -r '.AttachedPolicies[] | "      \u2022 \(.PolicyName) (\(.PolicyArn))"' || true
+    echo "    - Inline Policies:"
+    aws iam list-role-policies --role-name "AWSConfigRole" 2>/dev/null | \
+        jq -r '.PolicyNames[] | "      \u2022 \(.)"' || true
+fi
+echo ""
+
+# S3 Buckets
+echo -e "${YELLOW}S3 Buckets:${NC}"
+aws s3 ls | grep -E "aws-waf-logs-|aws-config-bucket-" | awk '{print "  • s3://" $3}' || echo "  None found"
+echo ""
+
+# AWS Config
+echo -e "${YELLOW}AWS Config:${NC}"
+CONFIG_REC=$(aws configservice describe-configuration-recorders --region "$REGION" 2>/dev/null | jq -r '.ConfigurationRecorders[0].name // "None"')
+if [ "$CONFIG_REC" != "None" ]; then
+    echo "  • Configuration Recorder: $CONFIG_REC"
+    CONFIG_STATUS=$(aws configservice describe-configuration-recorder-status --region "$REGION" 2>/dev/null | \
+        jq -r '.ConfigurationRecordersStatus[0] | "    Status: \(.recording) | Last: \(.lastStatus)"')
+    echo "$CONFIG_STATUS"
+    DELIVERY_CH=$(aws configservice describe-delivery-channels --region "$REGION" 2>/dev/null | \
+        jq -r '.DeliveryChannels[0].name // "None"')
+    echo "  • Delivery Channel: $DELIVERY_CH"
+else
+    echo "  None configured"
+fi
+echo ""
+
+# Firewall Manager
+echo -e "${YELLOW}AWS Firewall Manager:${NC}"
+FMS_ADMIN=$(aws fms get-admin-account --region "$REGION" 2>/dev/null | jq -r '.AdminAccount // "None"')
+echo "  • Administrator Account: $FMS_ADMIN"
+FMS_POLICIES=$(aws fms list-policies --region "$REGION" 2>/dev/null | \
+    jq -r '.PolicyList[] | select(.PolicyName=="FMS-WAF-Policy") | "  \u2022 Policy: \(.PolicyName) (ID: \(.PolicyId))\n    Status: \(.PolicyStatus) | Remediation: \(.RemediationEnabled)"')
+if [ -n "$FMS_POLICIES" ]; then
+    echo "$FMS_POLICIES"
+else
+    echo "  • No FMS policies found"
+fi
+echo ""
+
+# WAF Web ACLs
+echo -e "${YELLOW}WAF Web ACLs (managed by FMS):${NC}"
+WAF_LIST=$(aws wafv2 list-web-acls --scope REGIONAL --region "$REGION" 2>/dev/null | \
+    jq -r '.WebACLs[] | "  \u2022 \(.Name) (ID: \(.Id))"')
+if [ -n "$WAF_LIST" ]; then
+    echo "$WAF_LIST"
+    # Show rule counts
+    aws wafv2 list-web-acls --scope REGIONAL --region "$REGION" 2>/dev/null | \
+        jq -r '.WebACLs[] | "\(.Name)|\(.Id)"' | while IFS='|' read NAME ID; do
+        RULE_COUNT=$(aws wafv2 get-web-acl --scope REGIONAL --region "$REGION" \
+            --name "$NAME" --id "$ID" 2>/dev/null | jq -r '.WebACL.Rules | length')
+        echo "    Rules: $RULE_COUNT"
+    done
+else
+    echo "  None found (may still be creating)"
+fi
+echo ""
+
+# SQS Queues
+echo -e "${YELLOW}SQS Queues:${NC}"
+SQS_LIST=$(aws sqs list-queues --region "$REGION" 2>/dev/null | jq -r '.QueueUrls[]?' | grep -E 'aws-waf-logs|waf-logs' || true)
+if [ -n "$SQS_LIST" ]; then
+    echo "$SQS_LIST" | while read QUEUE_URL; do
+        QUEUE_NAME=$(basename "$QUEUE_URL")
+        QUEUE_ARN=$(aws sqs get-queue-attributes --queue-url "$QUEUE_URL" --attribute-names QueueArn --region "$REGION" 2>/dev/null | jq -r '.Attributes.QueueArn' || echo "unknown")
+        echo "  • $QUEUE_NAME"
+        echo "    URL: $QUEUE_URL"
+        echo "    ARN: $QUEUE_ARN"
+    done
+else
+    echo "  None found"
+fi
+echo ""
+
+# Secrets Manager
+echo -e "${YELLOW}AWS Secrets Manager:${NC}"
+SECRETS_LIST=$(aws secretsmanager list-secrets --region "$REGION" 2>/dev/null | \
+    jq -r '.SecretList[] | select(.Name | contains("elastic-serverless-forwarder")) | "  \u2022 \(.Name)\n    ARN: \(.ARN)"')
+if [ -n "$SECRETS_LIST" ]; then
+    echo "$SECRETS_LIST"
+else
+    echo "  None found"
+fi
+echo ""
+
+# CloudFormation Stacks
+echo -e "${YELLOW}CloudFormation Stacks:${NC}"
+CFN_LIST=$(aws cloudformation list-stacks --region "$REGION" 2>/dev/null | \
+    jq -r '.StackSummaries[] | select(.StackName | contains("elastic-serverless-forwarder")) | select(.StackStatus!="DELETE_COMPLETE") | "  \u2022 \(.StackName)\n    Status: \(.StackStatus)\n    Created: \(.CreationTime)"')
+if [ -n "$CFN_LIST" ]; then
+    echo "$CFN_LIST"
+    # Get Lambda function from stack
+    STACK_NAME=$(aws cloudformation list-stacks --region "$REGION" 2>/dev/null | \
+        jq -r '.StackSummaries[] | select(.StackName | contains("elastic-serverless-forwarder")) | select(.StackStatus!="DELETE_COMPLETE") | .StackName' | head -1)
+    if [ -n "$STACK_NAME" ]; then
+        LAMBDA_ARN=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" 2>/dev/null | \
+            jq -r '.Stacks[0].Outputs[]? | select(.OutputKey=="ElasticServerlessForwarderArn") | .OutputValue')
+        if [ -n "$LAMBDA_ARN" ]; then
+            echo "    Lambda Function: $(echo "$LAMBDA_ARN" | grep -o 'function:[^:]*' | cut -d':' -f2)"
+        fi
+    fi
+else
+    echo "  None found"
+fi
+echo ""
+
+# S3 Event Notifications
+echo -e "${YELLOW}S3 Event Notifications:${NC}"
+WAF_BUCKET="aws-waf-logs-${ACCOUNT_ID}"
+if aws s3 ls "s3://${WAF_BUCKET}" 2>/dev/null > /dev/null; then
+    NOTIF_CONFIG=$(aws s3api get-bucket-notification-configuration --bucket "$WAF_BUCKET" --region "$REGION" 2>/dev/null | \
+        jq -r '.QueueConfigurations[]? | "  \u2022 Event: \(.Events[] // "N/A") → SQS\n    Queue: \(.QueueArn)"')
+    if [ -n "$NOTIF_CONFIG" ]; then
+        echo "$NOTIF_CONFIG"
+    else
+        echo "  None configured"
+    fi
+else
+    echo "  WAF bucket not found"
+fi
+echo ""
+
+print_section "Cleanup Instructions"
+
+echo "To delete ALL resources created by this script, run:"
+echo ""
+echo -e "  ${GREEN}./setup-production.sh --delete${NC}"
+echo ""
+echo "This will remove:"
+echo "  • All Firewall Manager policies and Web ACLs"
+echo "  • CloudFormation stacks and Lambda functions"
+echo "  • SQS queues and Secrets"
+echo "  • S3 buckets (WAF logs and Config)"
+echo "  • AWS Config recorder"
+echo "  • IAM roles"
+echo ""
+
